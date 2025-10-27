@@ -1,0 +1,1351 @@
+================================================================================
+FILE: CarFinderSnapIOS/CarFinderSnapIOS.csproj
+================================================================================
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0-ios</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>CarFinderSnapIOS</RootNamespace>
+    <UseMaui>true</UseMaui>
+    <SingleProject>true</SingleProject>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="2.88.6" />
+    <PackageReference Include="SkiaSharp.Views.Maui.Core" Version="2.88.6" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <MauiAsset Include="Resources\Raw\**" LogicalName="%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
+
+================================================================================
+FILE: CarFinderSnapIOS/MauiProgram.cs
+================================================================================
+using Microsoft.Extensions.Logging;
+
+namespace CarFinderSnapIOS;
+
+public static class MauiProgram
+{
+    public static MauiApp CreateMauiApp()
+    {
+        var builder = MauiApp.CreateBuilder();
+        builder.UseMauiApp<App>();
+
+#if DEBUG
+        builder.Logging.AddDebug();
+#endif
+        builder.Services.AddSingleton<Services.Audio.IAudioRouteMonitor, Services.Audio.AudioRouteMonitor>();
+        builder.Services.AddSingleton<Services.Images.IScreenshotAnnotator, Services.Images.ScreenshotAnnotator>();
+        builder.Services.AddSingleton<Services.Images.IGallerySaver, Services.Images.GallerySaver>();
+        builder.Services.AddSingleton<Services.Images.IImageResizer, Services.Images.ImageResizer>();
+        builder.Services.AddSingleton<Services.Notifications.INotificationService, Services.Notifications.NotificationService>();
+        builder.Services.AddSingleton<Services.Maps.IMapLauncher, Services.Maps.MapLauncher>();
+        builder.Services.AddSingleton<Services.Data.IVehicleStore, Services.Data.VehicleStore>();
+
+        return builder.Build();
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/App.xaml
+================================================================================
+<?xml version="1.0" encoding="utf-8" ?>
+<Application xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             x:Class="CarFinderSnapIOS.App">
+</Application>
+
+================================================================================
+FILE: CarFinderSnapIOS/App.xaml.cs
+================================================================================
+using CarFinderSnapIOS.Services.Notifications;
+
+namespace CarFinderSnapIOS;
+
+public partial class App : Application
+{
+    public static bool PendingCapture { get; set; }
+
+    public App()
+    {
+        InitializeComponent();
+        MainPage = new NavigationPage(new MainPage());
+    }
+
+    protected override void OnResume()
+    {
+        base.OnResume();
+        if (PendingCapture && Current?.MainPage is MainPage mp)
+        {
+            PendingCapture = false;
+            mp.TryCaptureAfterReturn();
+        }
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/MainPage.xaml
+================================================================================
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             x:Class="CarFinderSnapIOS.MainPage"
+             Title="Car Finder (iOS)">
+  <ScrollView>
+    <VerticalStackLayout Padding="16" Spacing="12">
+
+      <VerticalStackLayout Spacing="8">
+        <Label Text="Select Vehicle:" />
+        <ScrollView Orientation="Horizontal" HeightRequest="80">
+          <HorizontalStackLayout x:Name="VehicleSelector" Spacing="12" />
+        </ScrollView>
+        <HorizontalStackLayout Spacing="10">
+          <Label x:Name="ActiveVehicleLabel" Text="No vehicle selected" VerticalOptions="Center" FontAttributes="Bold" />
+          <Button Text="Manage" Clicked="OnManageVehicles" />
+        </HorizontalStackLayout>
+      </VerticalStackLayout>
+
+      <HorizontalStackLayout Spacing="10">
+        <Button Text="Request Permissions" Clicked="OnRequestPermissionsClicked" />
+        <Button Text="Test: Capture Now" Clicked="OnTestCaptureClicked" />
+        <Button Text="History" Clicked="OnOpenHistory" />
+      </HorizontalStackLayout>
+
+      <Label x:Name="Status" Text="Waiting for audio disconnect…" />
+
+      <Border StrokeThickness="1" Stroke="Gray" Padding="10" StrokeShape="RoundRectangle 8">
+        <VerticalStackLayout Spacing="6">
+          <Label Text="Last parked (active vehicle)" FontAttributes="Bold" />
+          <Label x:Name="LastLocLabel" LineBreakMode="WordWrap" />
+          <HorizontalStackLayout Spacing="10">
+            <Button Text="Open in Apple Maps" Clicked="OnOpenAppleMaps" />
+            <Button Text="Open in Google Maps" Clicked="OnOpenGoogleMaps" />
+          </HorizontalStackLayout>
+        </VerticalStackLayout>
+      </Border>
+
+      <Label Text="Tip: If disconnect happens in background, you'll get a notification; open the app to save."
+             FontSize="12" TextColor="Gray" />
+    </VerticalStackLayout>
+  </ScrollView>
+</ContentPage>
+
+================================================================================
+FILE: CarFinderSnapIOS/MainPage.xaml.cs
+================================================================================
+using CarFinderSnapIOS.Models;
+using CarFinderSnapIOS.Services.Audio;
+using CarFinderSnapIOS.Services.Data;
+using CarFinderSnapIOS.Services.Images;
+using CarFinderSnapIOS.Services.Maps;
+using CarFinderSnapIOS.Services.Notifications;
+using Microsoft.Maui.Devices.Sensors;
+
+namespace CarFinderSnapIOS;
+
+public partial class MainPage : ContentPage
+{
+    private readonly IAudioRouteMonitor _audioMonitor;
+    private readonly IScreenshotAnnotator _annotator;
+    private readonly IGallerySaver _gallerySaver;
+    private readonly INotificationService _notifier;
+    private readonly IMapLauncher _maps;
+    private readonly IVehicleStore _store;
+
+    private Vehicle? _activeVehicle;
+    private List<Vehicle> _allVehicles = new();
+
+    public MainPage(
+        IAudioRouteMonitor audioMonitor,
+        IScreenshotAnnotator annotator,
+        IGallerySaver gallerySaver,
+        INotificationService notifier,
+        IMapLauncher maps,
+        IVehicleStore store)
+    {
+        InitializeComponent();
+        _audioMonitor = audioMonitor;
+        _annotator = annotator;
+        _gallerySaver = gallerySaver;
+        _notifier = notifier;
+        _maps = maps;
+        _store = store;
+
+        _audioMonitor.AudioDisconnected += OnAudioDisconnected;
+    }
+
+    protected override async void OnAppearing()
+    {
+        base.OnAppearing();
+        await LoadVehiclesAsync();
+        _audioMonitor.Start();
+    }
+
+    protected override void OnDisappearing()
+    {
+        base.OnDisappearing();
+        _audioMonitor.Stop();
+    }
+
+    private async Task LoadVehiclesAsync()
+    {
+        var _ = await _store.EnsureDefaultAsync();
+        var all = await _store.GetAllAsync();
+        var active = await _store.GetActiveAsync();
+        _activeVehicle = active ?? all.FirstOrDefault();
+        _allVehicles = all.ToList();
+
+        BuildVehicleSelector();
+        UpdateActiveVehicleLabel();
+        RenderLastLocation();
+    }
+
+    private void BuildVehicleSelector()
+    {
+        VehicleSelector.Clear();
+
+        foreach (var vehicle in _allVehicles)
+        {
+            var container = new Border
+            {
+                WidthRequest = 64,
+                HeightRequest = 64,
+                StrokeThickness = 3,
+                Stroke = vehicle.Id == _activeVehicle?.Id ? Colors.Blue : Colors.LightGray,
+                StrokeShape = new RoundRectangle { CornerRadius = 32 },
+                Padding = 0
+            };
+
+            View content;
+
+            if (!string.IsNullOrWhiteSpace(vehicle.PhotoPath) && File.Exists(vehicle.PhotoPath))
+            {
+                content = new Image
+                {
+                    Source = ImageSource.FromFile(vehicle.PhotoPath),
+                    Aspect = Aspect.AspectFill,
+                    WidthRequest = 58,
+                    HeightRequest = 58
+                };
+                ((Image)content).Clip = new RoundRectangle { CornerRadius = 29 };
+            }
+            else
+            {
+                content = new Label
+                {
+                    Text = vehicle.Icon,
+                    FontSize = 32,
+                    HorizontalOptions = LayoutOptions.Center,
+                    VerticalOptions = LayoutOptions.Center
+                };
+            }
+
+            container.Content = content;
+
+            var tapGesture = new TapGestureRecognizer();
+            var vehicleId = vehicle.Id;
+            tapGesture.Tapped += async (s, e) => await SelectVehicleAsync(vehicleId);
+            container.GestureRecognizers.Add(tapGesture);
+
+            VehicleSelector.Add(container);
+        }
+    }
+
+    private async Task SelectVehicleAsync(string vehicleId)
+    {
+        var vehicle = _allVehicles.FirstOrDefault(v => v.Id == vehicleId);
+        if (vehicle == null) return;
+
+        _activeVehicle = vehicle;
+        await _store.SetActiveAsync(_activeVehicle.Id);
+
+        BuildVehicleSelector();
+        UpdateActiveVehicleLabel();
+        RenderLastLocation();
+    }
+
+    private void UpdateActiveVehicleLabel()
+    {
+        if (_activeVehicle == null)
+        {
+            ActiveVehicleLabel.Text = "No vehicle selected";
+            return;
+        }
+
+        var icon = !string.IsNullOrWhiteSpace(_activeVehicle.PhotoPath) && File.Exists(_activeVehicle.PhotoPath)
+            ? "📷"
+            : _activeVehicle.Icon;
+
+        ActiveVehicleLabel.Text = $"{icon} {_activeVehicle.Name}";
+    }
+
+    private async void OnManageVehicles(object sender, EventArgs e)
+    {
+        var page = new VehiclesPage(_store);
+        page.VehicleListChanged += async (_, __) =>
+        {
+            await LoadVehiclesAsync();
+        };
+        await Navigation.PushAsync(page);
+    }
+
+    private async void OnOpenHistory(object sender, EventArgs e)
+    {
+        if (_activeVehicle == null) return;
+        await Navigation.PushAsync(new HistoryPage(_store, _activeVehicle.Id, _maps));
+    }
+
+    private async void OnRequestPermissionsClicked(object sender, EventArgs e)
+    {
+        var loc = await Permissions.RequestAsync<Permissions.LocationWhenInUse>();
+        await _notifier.RequestPermissionAsync();
+        Status.Text = $"Location: {loc}";
+    }
+
+    private async void OnTestCaptureClicked(object sender, EventArgs e)
+    {
+        await CaptureAnnotateSaveAsync("Manual test");
+    }
+
+    private async void OnAudioDisconnected(object? sender, AudioRouteChangedEventArgs e)
+    {
+        if (Application.Current?.ApplicationState == Microsoft.Maui.ApplicationModel.AppLifecycleState.Foreground)
+        {
+            Status.Text = $"Audio disconnected: {e.Reason} — capturing…";
+            await CaptureAnnotateSaveAsync(e.Reason);
+        }
+        else
+        {
+            App.PendingCapture = true;
+            await _notifier.ShowAsync("Headphones disconnected", "Open the app to save your car's location.");
+        }
+    }
+
+    public async void TryCaptureAfterReturn()
+    {
+        Status.Text = "App resumed after disconnect — capturing…";
+        await CaptureAnnotateSaveAsync("Resumed after audio disconnect");
+    }
+
+    private async Task CaptureAnnotateSaveAsync(string reason)
+    {
+        if (_activeVehicle == null)
+        {
+            await LoadVehiclesAsync();
+            if (_activeVehicle == null) { Status.Text = "No vehicle configured."; return; }
+        }
+
+        try
+        {
+            var locReq = new GeolocationRequest(GeolocationAccuracy.Best, TimeSpan.FromSeconds(10));
+            var loc = await Geolocation.Default.GetLocationAsync(locReq);
+
+            var shot = await Screenshot.CaptureAsync();
+            if (shot == null) throw new InvalidOperationException("Unable to capture screenshot (app must be foreground).");
+            await using var shotStream = await shot.OpenReadAsync();
+
+            var caption = BuildCaption(_activeVehicle, reason, loc);
+
+            using var annotated = _annotator.Annotate(shotStream, caption);
+
+            var filename = $"{Sanitize(_activeVehicle.Name)}_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+            await _gallerySaver.SaveAsync(annotated, filename);
+
+            var snap = new Models.ParkedSnapshot
+            {
+                Timestamp = DateTimeOffset.Now,
+                Latitude = loc?.Latitude ?? 0,
+                Longitude = loc?.Longitude ?? 0,
+                AccuracyMeters = loc?.Accuracy,
+                Reason = reason,
+                ScreenshotFilename = filename
+            };
+            await _store.AddSnapshotToActiveAsync(snap);
+
+            var active = await _store.GetActiveAsync();
+            _activeVehicle = active;
+            UpdateActiveVehicleLabel();
+            RenderLastLocation();
+
+            Status.Text = $"Saved {filename}";
+        }
+        catch (Exception ex)
+        {
+            Status.Text = $"Error: {ex.Message}";
+        }
+    }
+
+    private static string BuildCaption(Vehicle vehicle, string reason, Location? loc)
+    {
+        var ts = DateTimeOffset.Now.ToString("u");
+        var header = $"{(string.IsNullOrWhiteSpace(vehicle.PhotoPath) ? vehicle.Icon : "🚘")} {vehicle.Name}";
+        if (loc == null)
+            return $"{header}\nAudio: {reason}\nTime: {ts}\nLocation: unavailable";
+        return $"{header}\nAudio: {reason}\nTime: {ts}\nLat: {loc.Latitude:F6}, Lng: {loc.Longitude:F6}\nAccuracy: {loc.Accuracy} m";
+    }
+
+    private void RenderLastLocation()
+    {
+        if (_activeVehicle?.LastParked == null)
+        {
+            LastLocLabel.Text = "No saved location yet for this vehicle.";
+            return;
+        }
+        var p = _activeVehicle.LastParked;
+        LastLocLabel.Text =
+            $"{(string.IsNullOrWhiteSpace(_activeVehicle.PhotoPath) ? _activeVehicle.Icon : "📍")} {_activeVehicle.Name}\n" +
+            $"When: {p!.Timestamp.LocalDateTime}\n" +
+            $"Lat: {p.Latitude:F6}, Lng: {p.Longitude:F6}, Acc: {p.AccuracyMeters} m";
+    }
+
+    private async void OnOpenAppleMaps(object sender, EventArgs e)
+    {
+        var p = _activeVehicle?.LastParked;
+        if (p == null) return;
+        await _maps.OpenAppleMapsAsync(new Location(p.Latitude, p.Longitude) { Accuracy = p.AccuracyMeters }, $"{_activeVehicle!.Name}");
+    }
+
+    private async void OnOpenGoogleMaps(object sender, EventArgs e)
+    {
+        var p = _activeVehicle?.LastParked;
+        if (p == null) return;
+        await _maps.OpenGoogleMapsAsync(new Location(p.Latitude, p.Longitude) { Accuracy = p.AccuracyMeters }, $"{_activeVehicle!.Name}");
+    }
+
+    private static string Sanitize(string name)
+    {
+        foreach (var c in Path.GetInvalidFileNameChars())
+            name = name.Replace(c, '_');
+        return name.Replace(' ', '_');
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/VehiclesPage.xaml
+================================================================================
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             x:Class="CarFinderSnapIOS.VehiclesPage"
+             x:Name="VehiclesPageRoot"
+             Title="Vehicles">
+  <VerticalStackLayout Padding="16" Spacing="12">
+    <CollectionView x:Name="VehiclesList" SelectionMode="None">
+      <CollectionView.ItemTemplate>
+        <DataTemplate>
+          <Grid ColumnDefinitions="40,*,Auto,Auto" Padding="6">
+            <Image Grid.Column="0" WidthRequest="28" HeightRequest="28" Aspect="AspectFill"
+                   Source="{Binding PhotoPath}" IsVisible="False">
+              <Image.Clip>
+                <RoundRectangle GeometryTransform="1" CornerRadius="14" />
+              </Image.Clip>
+              <Image.Triggers>
+                <DataTrigger TargetType="Image" Binding="{Binding PhotoPath}" Value="{x:Null}">
+                  <Setter Property="IsVisible" Value="False" />
+                </DataTrigger>
+                <DataTrigger TargetType="Image" Binding="{Binding PhotoPath}" Value="">
+                  <Setter Property="IsVisible" Value="False" />
+                </DataTrigger>
+              </Image.Triggers>
+            </Image>
+
+            <Label Grid.Column="0" Text="{Binding Icon}" FontSize="24" VerticalOptions="Center" IsVisible="True">
+              <Label.Triggers>
+                <DataTrigger TargetType="Label" Binding="{Binding PhotoPath}" Value="{x:Null}">
+                  <Setter Property="IsVisible" Value="True" />
+                </DataTrigger>
+                <DataTrigger TargetType="Label" Binding="{Binding PhotoPath}" Value="">
+                  <Setter Property="IsVisible" Value="True" />
+                </DataTrigger>
+              </Label.Triggers>
+            </Label>
+
+            <Label Grid.Column="1" Text="{Binding Name}" VerticalOptions="Center" />
+            <Button Grid.Column="2" Text="Edit" Command="{Binding Source={x:Reference VehiclesPageRoot}, Path=BindingContext.EditCommand}" CommandParameter="{Binding .}" />
+            <Button Grid.Column="3" Text="Delete" Command="{Binding Source={x:Reference VehiclesPageRoot}, Path=BindingContext.DeleteCommand}" CommandParameter="{Binding .}" />
+          </Grid>
+        </DataTemplate>
+      </CollectionView.ItemTemplate>
+    </CollectionView>
+
+    <Button Text="Add Vehicle" Clicked="OnAddVehicle" />
+  </VerticalStackLayout>
+</ContentPage>
+
+================================================================================
+FILE: CarFinderSnapIOS/VehiclesPage.xaml.cs
+================================================================================
+using CarFinderSnapIOS.Models;
+using CarFinderSnapIOS.Services.Data;
+using System.Collections.ObjectModel;
+using System.Windows.Input;
+
+namespace CarFinderSnapIOS;
+
+public partial class VehiclesPage : ContentPage
+{
+    private readonly IVehicleStore _store;
+    public event EventHandler? VehicleListChanged;
+
+    public ObservableCollection<Vehicle> Vehicles { get; } = new();
+    public ICommand EditCommand { get; }
+    public ICommand DeleteCommand { get; }
+
+    public VehiclesPage(IVehicleStore store)
+    {
+        InitializeComponent();
+        _store = store;
+        BindingContext = this;
+
+        EditCommand = new Command<Vehicle>(async v => await EditAsync(v));
+        DeleteCommand = new Command<Vehicle>(async v => await DeleteAsync(v));
+    }
+
+    protected override async void OnAppearing()
+    {
+        base.OnAppearing();
+        await ReloadAsync();
+    }
+
+    private async Task ReloadAsync()
+    {
+        Vehicles.Clear();
+        var all = await _store.GetAllAsync();
+        foreach (var v in all) Vehicles.Add(v);
+        VehiclesList.ItemsSource = Vehicles;
+    }
+
+    private async Task EditAsync(Vehicle vehicle)
+    {
+        var page = new VehicleEditPage(vehicle);
+        page.Saved += async (_, updated) =>
+        {
+            await _store.UpdateAsync(updated);
+            await ReloadAsync();
+            VehicleListChanged?.Invoke(this, EventArgs.Empty);
+        };
+        await Navigation.PushAsync(page);
+    }
+
+    private async Task DeleteAsync(Vehicle vehicle)
+    {
+        var confirm = await DisplayAlert("Delete Vehicle", $"Delete '{vehicle.Name}'?", "Delete", "Cancel");
+        if (!confirm) return;
+        await _store.DeleteAsync(vehicle.Id);
+        await ReloadAsync();
+        VehicleListChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private async void OnAddVehicle(object sender, EventArgs e)
+    {
+        var v = new Vehicle { Name = "New Vehicle", Icon = "🚗" };
+        var page = new VehicleEditPage(v);
+        page.Saved += async (_, created) =>
+        {
+            await _store.AddAsync(created);
+            await ReloadAsync();
+            VehicleListChanged?.Invoke(this, EventArgs.Empty);
+        };
+        await Navigation.PushAsync(page);
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/VehicleEditPage.xaml
+================================================================================
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             x:Class="CarFinderSnapIOS.VehicleEditPage"
+             Title="Edit Vehicle">
+  <VerticalStackLayout Padding="16" Spacing="12">
+    <HorizontalStackLayout Spacing="8">
+      <Label Text="Name" WidthRequest="80" VerticalOptions="Center" />
+      <Entry x:Name="NameEntry" Placeholder="Vehicle name" />
+    </HorizontalStackLayout>
+
+    <HorizontalStackLayout Spacing="8" VerticalOptions="Center">
+      <Label Text="Icon" WidthRequest="80" VerticalOptions="Center" />
+      <Picker x:Name="IconPicker" WidthRequest="200" />
+      <Label x:Name="IconPreview" FontSize="28" />
+    </HorizontalStackLayout>
+
+    <Border Stroke="Gray" StrokeThickness="1" Padding="10" StrokeShape="RoundRectangle 8">
+      <VerticalStackLayout Spacing="8">
+        <Label Text="Photo icon (optional)" />
+        <Image x:Name="PhotoPreview" HeightRequest="120" Aspect="AspectFill" />
+        <HorizontalStackLayout Spacing="10">
+          <Button Text="Take Photo" Clicked="OnTakePhoto" />
+          <Button Text="Remove Photo" Clicked="OnRemovePhoto" />
+        </HorizontalStackLayout>
+      </VerticalStackLayout>
+    </Border>
+
+    <Button Text="Save" Clicked="OnSave" />
+  </VerticalStackLayout>
+</ContentPage>
+
+================================================================================
+FILE: CarFinderSnapIOS/VehicleEditPage.xaml.cs
+================================================================================
+using CarFinderSnapIOS.Models;
+using CarFinderSnapIOS.Services.Images;
+
+namespace CarFinderSnapIOS;
+
+public partial class VehicleEditPage : ContentPage
+{
+    private readonly Vehicle _vehicle;
+    private readonly IImageResizer _resizer;
+
+    public event EventHandler<Vehicle>? Saved;
+
+    private static readonly string[] EmojiIcons = new[]
+    {
+        "🚗","🚙","🛻","🚕","🚓","🚐","🚚","🏎️","🚜","🚘","🚖"
+    };
+
+    public VehicleEditPage(Vehicle vehicle)
+    {
+        InitializeComponent();
+        _vehicle = vehicle;
+        _resizer = Application.Current!.Services.GetService(typeof(IImageResizer)) as IImageResizer
+                   ?? throw new InvalidOperationException("ImageResizer not registered");
+
+        NameEntry.Text = _vehicle.Name;
+
+        IconPicker.ItemsSource = EmojiIcons;
+        var idx = Array.IndexOf(EmojiIcons, _vehicle.Icon);
+        IconPicker.SelectedIndex = idx >= 0 ? idx : 0;
+        IconPreview.Text = _vehicle.Icon;
+        IconPicker.SelectedIndexChanged += (_, __) =>
+        {
+            IconPreview.Text = (string)IconPicker.SelectedItem!;
+        };
+
+        if (!string.IsNullOrWhiteSpace(_vehicle.PhotoPath) && File.Exists(_vehicle.PhotoPath))
+            PhotoPreview.Source = ImageSource.FromFile(_vehicle.PhotoPath);
+        else
+            PhotoPreview.Source = null;
+    }
+
+    private async void OnTakePhoto(object sender, EventArgs e)
+    {
+        try
+        {
+            var result = await Microsoft.Maui.Media.MediaPicker.Default.CapturePhotoAsync(new Microsoft.Maui.Media.MediaPickerOptions
+            {
+                Title = $"Vehicle_{_vehicle.Id}"
+            });
+            if (result == null) return;
+
+            await using var stream = await result.OpenReadAsync();
+            using var resized = _resizer.ResizeSquare(stream, 256);
+
+            var dir = Path.Combine(FileSystem.AppDataDirectory, "vehicle-icons");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, $"{_vehicle.Id}.png");
+            await using (var fs = File.Open(path, FileMode.Create, FileAccess.Write))
+            {
+                await resized.CopyToAsync(fs);
+            }
+
+            _vehicle.PhotoPath = path;
+            PhotoPreview.Source = ImageSource.FromFile(path);
+        }
+        catch (Exception ex)
+        {
+            await DisplayAlert("Camera error", ex.Message, "OK");
+        }
+    }
+
+    private void OnRemovePhoto(object sender, EventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(_vehicle.PhotoPath) && File.Exists(_vehicle.PhotoPath))
+        {
+            try { File.Delete(_vehicle.PhotoPath); } catch { /* ignore */ }
+        }
+        _vehicle.PhotoPath = null;
+        PhotoPreview.Source = null;
+    }
+
+    private async void OnSave(object sender, EventArgs e)
+    {
+        var name = (NameEntry.Text ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            await DisplayAlert("Validation", "Please enter a vehicle name.", "OK");
+            return;
+        }
+        _vehicle.Name = name;
+        _vehicle.Icon = (string)IconPicker.SelectedItem!;
+        Saved?.Invoke(this, _vehicle);
+        await Navigation.PopAsync();
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/HistoryPage.xaml
+================================================================================
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:conv="clr-namespace:CarFinderSnapIOS.Converters"
+             x:Class="CarFinderSnapIOS.HistoryPage"
+             x:Name="HistoryPageRoot"
+             Title="History">
+  <ContentPage.Resources>
+    <ResourceDictionary>
+      <conv:SnapshotToTextConverter x:Key="SnapshotToTextConverter" />
+    </ResourceDictionary>
+  </ContentPage.Resources>
+
+  <VerticalStackLayout Padding="16" Spacing="8">
+    <CollectionView x:Name="HistoryList" SelectionMode="None">
+      <CollectionView.ItemTemplate>
+        <DataTemplate>
+          <Grid Padding="8" RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto,Auto">
+            <Label Grid.Row="0" Grid.ColumnSpan="3" Text="{Binding Timestamp, StringFormat='{}{0:G}'}" FontAttributes="Bold" />
+            <Label Grid.Row="1" Grid.Column="0"
+                   Text="{Binding ., Converter={StaticResource SnapshotToTextConverter}}"
+                   LineBreakMode="WordWrap" />
+            <Button Grid.Row="1" Grid.Column="1" Text="Apple" Command="{Binding Source={x:Reference HistoryPageRoot}, Path=BindingContext.OpenAppleCommand}" CommandParameter="{Binding .}" />
+            <Button Grid.Row="1" Grid.Column="2" Text="Google" Command="{Binding Source={x:Reference HistoryPageRoot}, Path=BindingContext.OpenGoogleCommand}" CommandParameter="{Binding .}" />
+          </Grid>
+        </DataTemplate>
+      </CollectionView.ItemTemplate>
+    </CollectionView>
+    <Label x:Name="EmptyLabel" Text="No history yet." IsVisible="False" />
+  </VerticalStackLayout>
+</ContentPage>
+
+================================================================================
+FILE: CarFinderSnapIOS/HistoryPage.xaml.cs
+================================================================================
+using System.Collections.ObjectModel;
+using System.Windows.Input;
+using CarFinderSnapIOS.Models;
+using CarFinderSnapIOS.Services.Data;
+using CarFinderSnapIOS.Services.Maps;
+using Microsoft.Maui.Devices.Sensors;
+
+namespace CarFinderSnapIOS;
+
+public partial class HistoryPage : ContentPage
+{
+    private readonly IVehicleStore _store;
+    private readonly IMapLauncher _maps;
+    private readonly string _vehicleId;
+
+    public ObservableCollection<ParkedSnapshot> Items { get; } = new();
+
+    public ICommand OpenAppleCommand { get; }
+    public ICommand OpenGoogleCommand { get; }
+
+    public HistoryPage(IVehicleStore store, string vehicleId, IMapLauncher maps)
+    {
+        InitializeComponent();
+        _store = store;
+        _vehicleId = vehicleId;
+        _maps = maps;
+
+        BindingContext = this;
+
+        OpenAppleCommand = new Command<ParkedSnapshot>(async s =>
+        {
+            var loc = new Location(s.Latitude, s.Longitude) { Accuracy = s.AccuracyMeters };
+            await _maps.OpenAppleMapsAsync(loc, "Parked Car");
+        });
+
+        OpenGoogleCommand = new Command<ParkedSnapshot>(async s =>
+        {
+            var loc = new Location(s.Latitude, s.Longitude) { Accuracy = s.AccuracyMeters };
+            await _maps.OpenGoogleMapsAsync(loc, "Parked Car");
+        });
+    }
+
+    protected override async void OnAppearing()
+    {
+        base.OnAppearing();
+        await ReloadAsync();
+    }
+
+    private async Task ReloadAsync()
+    {
+        Items.Clear();
+        var all = await _store.GetAllAsync();
+        var v = all.FirstOrDefault(x => x.Id == _vehicleId);
+        if (v?.History != null && v.History.Count > 0)
+        {
+            foreach (var s in v.History)
+                Items.Add(s);
+            HistoryList.ItemsSource = Items;
+            EmptyLabel.IsVisible = false;
+        }
+        else
+        {
+            HistoryList.ItemsSource = null;
+            EmptyLabel.IsVisible = true;
+        }
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Models/Vehicle.cs
+================================================================================
+namespace CarFinderSnapIOS.Models;
+
+public class Vehicle
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "My Vehicle";
+    public string Icon { get; set; } = "🚗";
+    public string? PhotoPath { get; set; }
+
+    public ParkedSnapshot? LastParked { get; set; }
+    public List<ParkedSnapshot> History { get; set; } = new();
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Models/ParkedSnapshot.cs
+================================================================================
+namespace CarFinderSnapIOS.Models;
+
+public class ParkedSnapshot
+{
+    public DateTimeOffset Timestamp { get; set; }
+    public double Latitude { get; set; }
+    public double Longitude { get; set; }
+    public double? AccuracyMeters { get; set; }
+    public string Reason { get; set; } = "";
+    public string ScreenshotFilename { get; set; } = "";
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Audio/IAudioRouteMonitor.cs
+================================================================================
+namespace CarFinderSnapIOS.Services.Audio;
+
+public class AudioRouteChangedEventArgs : EventArgs
+{
+    public string Reason { get; }
+    public AudioRouteChangedEventArgs(string reason) => Reason = reason;
+}
+
+public interface IAudioRouteMonitor
+{
+    event EventHandler<AudioRouteChangedEventArgs> AudioDisconnected;
+    void Start();
+    void Stop();
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Audio/AudioRouteMonitor.ios.cs
+================================================================================
+using AVFoundation;
+using Foundation;
+
+namespace CarFinderSnapIOS.Services.Audio;
+
+public class AudioRouteMonitor : IAudioRouteMonitor
+{
+    public event EventHandler<AudioRouteChangedEventArgs>? AudioDisconnected;
+    private NSObject? _obs;
+
+    public void Start()
+    {
+        if (_obs != null) return;
+        _obs = NSNotificationCenter.DefaultCenter.AddObserver(
+            AVAudioSession.RouteChangeNotification, HandleRouteChange);
+        AVAudioSession.SharedInstance().SetActive(true, out _);
+    }
+
+    public void Stop()
+    {
+        if (_obs != null)
+        {
+            NSNotificationCenter.DefaultCenter.RemoveObserver(_obs);
+            _obs = null;
+        }
+    }
+
+    private void HandleRouteChange(NSNotification n)
+    {
+        var reasonVal = n.UserInfo?[AVAudioSession.RouteChangeReasonKey];
+        if (reasonVal is NSNumber num)
+        {
+            var reason = (AVAudioSessionRouteChangeReason)num.Int32Value;
+            if (reason == AVAudioSessionRouteChangeReason.OldDeviceUnavailable)
+            {
+                AudioDisconnected?.Invoke(this, new AudioRouteChangedEventArgs("Old audio device unavailable (unplug/disconnect)"));
+            }
+        }
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Images/IScreenshotAnnotator.cs
+================================================================================
+namespace CarFinderSnapIOS.Services.Images;
+
+public interface IScreenshotAnnotator
+{
+    Stream Annotate(Stream pngScreenshotStream, string caption);
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Images/ScreenshotAnnotator.cs
+================================================================================
+using SkiaSharp;
+
+namespace CarFinderSnapIOS.Services.Images;
+
+public class ScreenshotAnnotator : IScreenshotAnnotator
+{
+    public Stream Annotate(Stream pngScreenshotStream, string caption)
+    {
+        using var input = new SKManagedStream(pngScreenshotStream);
+        using var original = SKBitmap.Decode(input) ?? throw new InvalidOperationException("Could not decode screenshot");
+        int width = original.Width;
+        int height = original.Height;
+
+        using var surface = SKSurface.Create(new SKImageInfo(width, height));
+        var canvas = surface.Canvas;
+        canvas.Clear(SKColors.Transparent);
+
+        canvas.DrawBitmap(original, 0, 0);
+
+        var bg = new SKPaint { Color = new SKColor(0, 0, 0, 170), IsAntialias = true };
+        var text = new SKPaint { Color = SKColors.White, IsAntialias = true, TextSize = Math.Max(26, width / 26f) };
+
+        var lines = WrapText(caption, text, width - 40);
+        float lineH = text.TextSize * 1.25f;
+        float boxH = lineH * lines.Count + 24;
+
+        var rect = new SKRect(10, height - boxH - 10, width - 10, height - 10);
+        canvas.DrawRoundRect(rect, 12, 12, bg);
+
+        float y = rect.Top + 16 + text.TextSize;
+        foreach (var l in lines)
+        {
+            canvas.DrawText(l, rect.Left + 16, y, text);
+            y += lineH;
+        }
+
+        using var img = surface.Snapshot();
+        using var data = img.Encode(SKEncodedImageFormat.Png, 100);
+        var outStream = new MemoryStream();
+        data.SaveTo(outStream);
+        outStream.Position = 0;
+        return outStream;
+    }
+
+    private static List<string> WrapText(string txt, SKPaint paint, float maxWidth)
+    {
+        var words = txt.Split(' ');
+        var lines = new List<string>();
+        var cur = "";
+
+        foreach (var w in words)
+        {
+            var cand = string.IsNullOrEmpty(cur) ? w : $"{cur} {w}";
+            if (paint.MeasureText(cand) <= maxWidth) cur = cand;
+            else { if (!string.IsNullOrEmpty(cur)) lines.Add(cur); cur = w; }
+        }
+        if (!string.IsNullOrEmpty(cur)) lines.Add(cur);
+        return lines;
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Images/IGallerySaver.cs
+================================================================================
+namespace CarFinderSnapIOS.Services.Images;
+
+public interface IGallerySaver
+{
+    Task SaveAsync(Stream pngStream, string filename);
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Images/GallerySaver.ios.cs
+================================================================================
+using Foundation;
+using Photos;
+
+namespace CarFinderSnapIOS.Services.Images;
+
+public class GallerySaver : IGallerySaver
+{
+    public async Task SaveAsync(Stream pngStream, string filename)
+    {
+        var temp = Path.Combine(Path.GetTempPath(), filename);
+        await using (var fs = File.Open(temp, FileMode.Create, FileAccess.Write))
+            await pngStream.CopyToAsync(fs);
+
+        var tcs = new TaskCompletionSource<bool>();
+        PHPhotoLibrary.SharedPhotoLibrary.PerformChanges(() =>
+        {
+            var url = NSUrl.FromFilename(temp);
+            var req = PHAssetCreationRequest.CreationRequestForAsset();
+            req.AddResource(PHAssetResourceType.Photo, url, new PHAssetResourceCreationOptions());
+        },
+        (success, error) =>
+        {
+            try
+            {
+                if (!success && error != null) throw new NSErrorException(error);
+                tcs.TrySetResult(success);
+            }
+            catch (Exception ex) { tcs.TrySetException(ex); }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { /* ignore */ }
+            }
+        });
+        await tcs.Task.ConfigureAwait(false);
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Images/IImageResizer.cs
+================================================================================
+namespace CarFinderSnapIOS.Services.Images;
+
+public interface IImageResizer
+{
+    Stream ResizeSquare(Stream input, int sizePx = 256);
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Images/ImageResizer.cs
+================================================================================
+using SkiaSharp;
+
+namespace CarFinderSnapIOS.Services.Images;
+
+public class ImageResizer : IImageResizer
+{
+    public Stream ResizeSquare(Stream input, int sizePx = 256)
+    {
+        using var managed = new SKManagedStream(input);
+        using var src = SKBitmap.Decode(managed) ?? throw new InvalidOperationException("Invalid image");
+        int min = Math.Min(src.Width, src.Height);
+        int x = (src.Width - min) / 2;
+        int y = (src.Height - min) / 2;
+
+        var info = new SKImageInfo(sizePx, sizePx, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using var surface = SKSurface.Create(info);
+        var canvas = surface.Canvas;
+        canvas.Clear(SKColors.Transparent);
+
+        var srcRect = new SKRectI(x, y, x + min, y + min);
+        var dstRect = new SKRect(0, 0, sizePx, sizePx);
+        canvas.DrawBitmap(src, srcRect, dstRect, new SKPaint { IsAntialias = true, FilterQuality = SKFilterQuality.High });
+
+        using var snapshot = surface.Snapshot();
+        using var data = snapshot.Encode(SKEncodedImageFormat.Png, 100);
+        var ms = new MemoryStream();
+        data.SaveTo(ms);
+        ms.Position = 0;
+        return ms;
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Notifications/INotificationService.cs
+================================================================================
+namespace CarFinderSnapIOS.Services.Notifications;
+
+public interface INotificationService
+{
+    Task RequestPermissionAsync();
+    Task ShowAsync(string title, string body);
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Notifications/NotificationService.ios.cs
+================================================================================
+using Foundation;
+using UserNotifications;
+
+namespace CarFinderSnapIOS.Services.Notifications;
+
+public class NotificationService : INotificationService
+{
+    public Task RequestPermissionAsync()
+    {
+        var tcs = new TaskCompletionSource();
+        UNUserNotificationCenter.Current.RequestAuthorization(
+            UNAuthorizationOptions.Alert | UNAuthorizationOptions.Sound,
+            (granted, err) => tcs.TrySetResult());
+        return tcs.Task;
+    }
+
+    public Task ShowAsync(string title, string body)
+    {
+        var content = new UNMutableNotificationContent
+        {
+            Title = title,
+            Body = body,
+            Sound = UNNotificationSound.Default
+        };
+
+        var trigger = UNTimeIntervalNotificationTrigger.CreateTrigger(0.1, false);
+        var request = UNNotificationRequest.FromIdentifier(Guid.NewGuid().ToString(), content, trigger);
+        UNUserNotificationCenter.Current.AddNotificationRequest(request, null);
+        return Task.CompletedTask;
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Maps/IMapLauncher.cs
+================================================================================
+using Microsoft.Maui.Devices.Sensors;
+
+namespace CarFinderSnapIOS.Services.Maps;
+
+public interface IMapLauncher
+{
+    Task OpenAppleMapsAsync(Location location, string? label = null);
+    Task OpenGoogleMapsAsync(Location location, string? label = null);
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Maps/MapLauncher.ios.cs
+================================================================================
+using Microsoft.Maui.Devices.Sensors;
+
+namespace CarFinderSnapIOS.Services.Maps;
+
+public class MapLauncher : IMapLauncher
+{
+    public Task OpenAppleMapsAsync(Location loc, string? label = null)
+    {
+        var q = Uri.EscapeDataString(label ?? "Location");
+        var uri = new Uri($"https://maps.apple.com/?ll={loc.Latitude:F6},{loc.Longitude:F6}&q={q}");
+        return Launcher.Default.OpenAsync(uri);
+    }
+
+    public async Task OpenGoogleMapsAsync(Location loc, string? label = null)
+    {
+        var q = Uri.EscapeDataString(label ?? "Location");
+        var gmUri = new Uri($"comgooglemaps://?q={loc.Latitude:F6},{loc.Longitude:F6}({q})&center={loc.Latitude:F6},{loc.Longitude:F6}&zoom=16");
+        if (await Launcher.Default.CanOpenAsync(gmUri))
+        {
+            await Launcher.Default.OpenAsync(gmUri);
+        }
+        else
+        {
+            var browserUri = new Uri($"https://maps.google.com/?q={loc.Latitude:F6},{loc.Longitude:F6}");
+            await Launcher.Default.OpenAsync(browserUri);
+        }
+    }
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Data/IVehicleStore.cs
+================================================================================
+using CarFinderSnapIOS.Models;
+
+namespace CarFinderSnapIOS.Services.Data;
+
+public interface IVehicleStore
+{
+    Task<IReadOnlyList<Vehicle>> GetAllAsync();
+    Task<Vehicle> EnsureDefaultAsync();
+    Task<Vehicle?> GetActiveAsync();
+    Task SetActiveAsync(string vehicleId);
+
+    Task AddAsync(Vehicle vehicle);
+    Task UpdateAsync(Vehicle vehicle);
+    Task DeleteAsync(string vehicleId);
+
+    Task AddSnapshotToActiveAsync(ParkedSnapshot snapshot);
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Services/Data/VehicleStore.cs
+================================================================================
+using System.Text.Json;
+using CarFinderSnapIOS.Models;
+
+namespace CarFinderSnapIOS.Services.Data;
+
+public class VehicleStore : IVehicleStore
+{
+    private readonly string _dbPath;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    private class Db
+    {
+        public string? ActiveId { get; set; }
+        public List<Vehicle> Vehicles { get; set; } = new();
+    }
+
+    public VehicleStore()
+    {
+        _dbPath = Path.Combine(FileSystem.AppDataDirectory, "vehicles.json");
+    }
+
+    public async Task<IReadOnlyList<Vehicle>> GetAllAsync()
+    {
+        var db = await LoadAsync();
+        return db.Vehicles.OrderBy(v => v.Name).ToList();
+    }
+
+    public async Task<Vehicle> EnsureDefaultAsync()
+    {
+        var db = await LoadAsync();
+        if (db.Vehicles.Count == 0)
+        {
+            var v = new Vehicle { Name = "Car", Icon = "🚗" };
+            db.Vehicles.Add(v);
+            db.ActiveId = v.Id;
+            await SaveAsync(db);
+            return v;
+        }
+        return db.Vehicles.First();
+    }
+
+    public async Task<Vehicle?> GetActiveAsync()
+    {
+        var db = await LoadAsync();
+        return db.Vehicles.FirstOrDefault(v => v.Id == db.ActiveId) ?? db.Vehicles.FirstOrDefault();
+    }
+
+    public async Task SetActiveAsync(string vehicleId)
+    {
+        var db = await LoadAsync();
+        if (db.Vehicles.Any(v => v.Id == vehicleId))
+        {
+            db.ActiveId = vehicleId;
+            await SaveAsync(db);
+        }
+    }
+
+    public async Task AddAsync(Vehicle vehicle)
+    {
+        var db = await LoadAsync();
+        if (db.Vehicles.Any(v => v.Id == vehicle.Id)) throw new InvalidOperationException("Vehicle already exists.");
+        db.Vehicles.Add(vehicle);
+        if (db.ActiveId == null) db.ActiveId = vehicle.Id;
+        await SaveAsync(db);
+    }
+
+    public async Task UpdateAsync(Vehicle vehicle)
+    {
+        var db = await LoadAsync();
+        var idx = db.Vehicles.FindIndex(v => v.Id == vehicle.Id);
+        if (idx < 0) throw new InvalidOperationException("Vehicle not found.");
+        db.Vehicles[idx] = vehicle;
+        await SaveAsync(db);
+    }
+
+    public async Task DeleteAsync(string vehicleId)
+    {
+        var db = await LoadAsync();
+        var removed = db.Vehicles.RemoveAll(v => v.Id == vehicleId);
+        if (removed > 0 && db.ActiveId == vehicleId)
+            db.ActiveId = db.Vehicles.FirstOrDefault()?.Id;
+        await SaveAsync(db);
+    }
+
+    public async Task AddSnapshotToActiveAsync(ParkedSnapshot snapshot)
+    {
+        var db = await LoadAsync();
+        var active = db.Vehicles.FirstOrDefault(v => v.Id == db.ActiveId) ?? db.Vehicles.FirstOrDefault();
+        if (active == null) return;
+        active.LastParked = snapshot;
+        active.History.Insert(0, snapshot);
+        if (active.History.Count > 50) active.History.RemoveRange(50, active.History.Count - 50);
+        await SaveAsync(db);
+    }
+
+    private async Task<Db> LoadAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (!File.Exists(_dbPath)) return new Db();
+            var json = await File.ReadAllTextAsync(_dbPath);
+            if (string.IsNullOrWhiteSpace(json)) return new Db();
+            return JsonSerializer.Deserialize<Db>(json, JsonOptions()) ?? new Db();
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task SaveAsync(Db db)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            var json = JsonSerializer.Serialize(db, JsonOptions());
+            Directory.CreateDirectory(Path.GetDirectoryName(_dbPath)!);
+            await File.WriteAllTextAsync(_dbPath, json);
+        }
+        finally { _gate.Release(); }
+    }
+
+    private static JsonSerializerOptions JsonOptions() => new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true
+    };
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Converters/SnapshotToTextConverter.cs
+================================================================================
+using System.Globalization;
+using CarFinderSnapIOS.Models;
+
+namespace CarFinderSnapIOS.Converters;
+
+public class SnapshotToTextConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (value is ParkedSnapshot s)
+            return $"Lat: {s.Latitude:F6}, Lng: {s.Longitude:F6}, Acc: {s.AccuracyMeters} m\nReason: {s.Reason}";
+        return "";
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) => throw new NotImplementedException();
+}
+
+================================================================================
+FILE: CarFinderSnapIOS/Platforms/iOS/Info.plist
+================================================================================
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>This app uses your location to mark where you left your car.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>This app saves annotated screenshots to your Photos.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Allow the app to use the camera to capture your vehicle icon.</string>
+  </dict>
+</plist>
+
+================================================================================
+FILE: CarFinderSnapIOS/.gitignore
+================================================================================
+bin/
+obj/
+.vs/
+*.user
+*.suo
+.DS_Store
+*.userprefs
+.idea/
+AppPackages/
+BundleArtifacts/
+*.ipa
+*.app
+
+================================================================================
+END OF PROJECT
+================================================================================
